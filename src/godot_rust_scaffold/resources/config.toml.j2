@@ -1,6 +1,6 @@
 [build]
 target-dir = "target"
-{% if double_precision %}
+{% if godot_bin %}
 
 [env]
 {{ godot_bin_env }} = { value = {{ godot_bin_literal }}, force = true }

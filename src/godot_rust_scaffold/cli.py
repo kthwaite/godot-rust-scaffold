@@ -9,10 +9,12 @@ res://../ paths). Custom Cargo targets also require updating library paths.
 """
 
 import json
+import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from enum import StrEnum
 from importlib.resources import files
@@ -30,6 +32,12 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
 from godot_rust_scaffold import resources
+
+DEFAULT_CRATE_VERSION = "0.5.6"
+DEFAULT_GODOT_VERSION = "4.7"
+DEFAULT_INTERACTIVE_GODOT_VERSION = "4.8"
+_CUSTOM_API_CHOICE = "custom"
+_MACOS_GODOT_APP = Path("/Applications/Godot.app/Contents/MacOS/Godot")
 
 app = typer.Typer(pretty_exceptions_enable=False)
 console = Console(markup=False)
@@ -69,12 +77,50 @@ def project_slug(name: str) -> tuple[str, str]:
     return slug, "game_" + slug.replace("-", "_")
 
 
+def _crate_version_tuple(crate_version: str) -> tuple[int, ...]:
+    return tuple(map(int, crate_version.split(".")))
+
+
+def _needs_llvm_for_custom_api(crate_version: str) -> bool:
+    """godot 0.5.3 switched api-custom to JSON-based codegen without bindgen/LLVM."""
+    return _crate_version_tuple(crate_version) < (0, 5, 3)
+
+
+def normalize_godot_version(godot_version: str) -> str:
+    """Validate and normalize a Godot 4.2+ version string."""
+    number = r"(?:0|[1-9][0-9]*)"
+    if not re.fullmatch(rf"4\.{number}(?:\.{number})?", godot_version):
+        raise ValueError("Godot version must be 4.MINOR or 4.MINOR.PATCH, e.g. 4.8.")
+    parts = godot_version.split(".")
+    if int(parts[1]) < 2:
+        raise ValueError("This scaffold requires Godot 4.2 or newer.")
+    # Patch zero uses the minor-level version (4.8, not 4.8.0).
+    if len(parts) == 3 and parts[2] == "0":
+        return ".".join(parts[:2])
+    return godot_version
+
+
+def find_godot_binary() -> Path | None:
+    """Locate a local Godot executable on PATH or the standard macOS app bundle."""
+    for candidate in ("godot4", "godot"):
+        found = shutil.which(candidate)
+        if found is not None:
+            return Path(found)
+    if (
+        sys.platform == "darwin"
+        and _MACOS_GODOT_APP.is_file()
+        and os.access(_MACOS_GODOT_APP, os.X_OK)
+    ):
+        return _MACOS_GODOT_APP
+    return None
+
+
 def _crate_features(crate_version: str) -> dict[str, list[str]]:
     """Fetch the published features for one stable, non-yanked crate release."""
     number = r"(?:0|[1-9][0-9]*)"
     if not re.fullmatch(rf"{number}\.{number}\.{number}", crate_version):
         raise ValueError(
-            "Godot crate version must be an exact stable release, e.g. 0.5.5."
+            f"Godot crate version must be an exact stable release, e.g. {DEFAULT_CRATE_VERSION}."
         )
     try:
         with urlopen("https://index.crates.io/go/do/godot", timeout=20) as response:
@@ -95,55 +141,54 @@ def _crate_features(crate_version: str) -> dict[str, list[str]]:
     return release["features"] | release.get("features2", {})
 
 
+def _supported_api_list(features: dict[str, list[str]]) -> str:
+    return ", ".join(
+        feature.removeprefix("api-").replace("-", ".")
+        for feature in features
+        if feature.startswith("api-4-")
+    )
+
+
 def validate_versions(
     crate_version: str,
     godot_version: str,
     double_precision: bool,
     *,
     features: dict[str, list[str]] | None = None,
+    use_custom_api: bool = False,
 ) -> str:
     """Verify published Cargo features before creating any project files."""
-    number = r"(?:0|[1-9][0-9]*)"
-    if not re.fullmatch(rf"4\.{number}(?:\.{number})?", godot_version):
-        raise ValueError("Godot version must be 4.MINOR or 4.MINOR.PATCH, e.g. 4.6.")
-    parts = godot_version.split(".")
-    if int(parts[1]) < 2:
-        raise ValueError("This scaffold requires Godot 4.2 or newer.")
-    # Patch zero uses the minor-level feature (api-4-6, not api-4-6-0).
-    if len(parts) == 3 and parts[2] == "0":
-        godot_version = ".".join(parts[:2])
+    godot_version = normalize_godot_version(godot_version)
     if features is None:
         features = _crate_features(crate_version)
-    api_version = (
-        ".".join(godot_version.split(".")[:2]) if double_precision else godot_version
-    )
-    api_feature = "api-" + api_version.replace(".", "-")
+    if double_precision or use_custom_api:
+        if double_precision and "double-precision" not in features:
+            raise ValueError(
+                f"godot crate {crate_version} does not support double-precision."
+            )
+        if "api-custom" not in features:
+            raise ValueError(
+                f"godot crate {crate_version} does not support api-custom."
+            )
+        return godot_version
+
+    api_feature = "api-" + godot_version.replace(".", "-")
     if api_feature not in features:
-        supported = ", ".join(
-            feature.removeprefix("api-").replace("-", ".")
-            for feature in features
-            if feature.startswith("api-4-")
-        )
+        supported = _supported_api_list(features)
         raise ValueError(
             f"godot crate {crate_version} does not support Godot API {godot_version}. "
             f"Supported API versions: {supported or 'none'}."
         )
-    if double_precision:
-        for feature in ("double-precision", "api-custom"):
-            if feature not in features:
-                raise ValueError(
-                    f"godot crate {crate_version} does not support {feature}."
-                )
     return godot_version
 
 
-def validate_double_engine(binary: Path, godot_version: str) -> Path:
-    """Check the custom API's actual version and ABI before generating a project.
-
-    In particular we want to ensure that 1) the engine's version matches the requested
-    API version, and 2) if double-precision is requested, that the engine was compiled
-    with precision=double.
-    """
+def validate_engine(
+    binary: Path,
+    godot_version: str | None,
+    *,
+    double_precision: bool,
+) -> tuple[Path, str]:
+    """Inspect a local Godot executable and verify its version, status, and precision."""
     binary = binary.expanduser().resolve()
     with tempfile.TemporaryDirectory(prefix="godot-rust-engine-") as directory:
         script = Path(directory) / "verify_engine.gd"
@@ -180,15 +225,48 @@ def validate_double_engine(binary: Path, godot_version: str) -> Path:
         raise ValueError(
             f"Godot engine {binary} did not report its version and precision."
         )
-    expected = godot_version if godot_version.count(".") == 2 else godot_version + ".0"
-    if info.get("version") != expected or info.get("status") != "stable":
+    reported = info.get("version")
+    status = info.get("status")
+    is_double = info.get("double")
+    if type(reported) is not str or type(is_double) is not bool:
         raise ValueError(
-            f"Custom Godot engine must match --godot-version {expected} (stable); "
-            f"found {info.get('version')} ({info.get('status')})."
+            f"Godot engine {binary} returned an incomplete version report."
         )
-    if info.get("double") is not True:
+    if godot_version is not None:
+        expected = (
+            godot_version if godot_version.count(".") == 2 else godot_version + ".0"
+        )
+        if reported != expected or status != "stable":
+            raise ValueError(
+                f"Godot engine must match --godot-version {expected} (stable); "
+                f"found {reported} ({status})."
+            )
+    elif status != "stable":
+        raise ValueError(
+            f"Godot engine must be a stable release (4.2+); found {reported} ({status})."
+        )
+    normalized = normalize_godot_version(reported)
+    if double_precision and not is_double:
         raise ValueError("Custom Godot engine must be compiled with precision=double.")
-    return binary
+    if not double_precision and is_double:
+        raise ValueError(
+            "Godot engine was compiled with precision=double; "
+            "pass --double-precision or select a single-precision engine."
+        )
+    return binary, normalized
+
+
+def _prompt_godot_binary(*, double_precision: bool, detected: Path | None) -> Path:
+    if double_precision:
+        raw = Prompt.ask("Custom Godot executable", console=console)
+    elif detected is not None:
+        raw = Prompt.ask("Godot executable", default=str(detected), console=console)
+    else:
+        raw = Prompt.ask("Godot executable", console=console)
+    raw = raw.strip()
+    if not raw:
+        raise ValueError("Godot executable path cannot be empty.")
+    return Path(raw)
 
 
 def create_project(
@@ -207,11 +285,9 @@ def create_project(
         name: Project title; used for the Godot project and Rust crate.
         parent: Existing directory to create the project in.
         crate_version: Exact stable godot crate release on crates.io.
-        godot_version: Godot API/minimum runtime version (4.MINOR or supported
-            4.MINOR.PATCH).
-        double_precision: Use f64 real; requires --godot-bin and LLVM/libclang for
-            api-custom.
-        godot_bin: Optional double-precision Godot executable matching --godot-version exactly.
+        godot_version: Godot API/minimum runtime version (4.MINOR or 4.MINOR.PATCH).
+        double_precision: Use f64 real; requires --godot-bin for api-custom.
+        godot_bin: Optional Godot executable for api-custom matching --godot-version.
         renderer: Godot rendering backend for the project.
 
     Raises:
@@ -231,6 +307,7 @@ def create_project(
     if not parent.is_dir():
         raise ValueError(f"Parent directory does not exist: {parent}")
 
+    use_custom_api = double_precision or godot_bin is not None
     root = parent / slug
     # Atomic mkdir: never reuse or overwrite an existing project, even a symlink.
     root.mkdir()
@@ -287,14 +364,15 @@ def create_project(
                     ),
                     api_feature=(
                         "api-custom"
-                        if double_precision
+                        if use_custom_api
                         else "api-" + godot_version.replace(".", "-")
                     ),
                     double_precision=double_precision,
+                    godot_bin=godot_bin,
                     godot_bin_literal=json.dumps(str(godot_bin), ensure_ascii=False),
                     godot_bin_env=(
                         "GDRUST_GODOT_BIN"
-                        if tuple(map(int, crate_version.split("."))) >= (0, 5, 0)
+                        if _crate_version_tuple(crate_version) >= (0, 5, 0)
                         else "GODOT4_BIN"
                     ),
                 )
@@ -351,32 +429,32 @@ def main(
             "--godot-crate-version",
             help="Exact stable godot crate release on crates.io.",
         ),
-    ] = "0.5.5",
+    ] = DEFAULT_CRATE_VERSION,
     godot_version: Annotated[
         str,
         typer.Option(
             "--godot-version",
-            help="Godot API/minimum runtime version (4.MINOR or supported 4.MINOR.PATCH).",
+            help="Godot API/minimum runtime version (4.MINOR or 4.MINOR.PATCH; 4.8 prompted by default).",
         ),
-    ] = "4.2",
+    ] = DEFAULT_GODOT_VERSION,
     double_precision: Annotated[
         bool,
         typer.Option(
             "--double-precision",
-            help="Use f64 real; requires --godot-bin and LLVM/libclang for api-custom.",
+            help="Use f64 real; requires --godot-bin for api-custom.",
         ),
     ] = False,
     godot_bin: Annotated[
         Path | None,
         typer.Option(
             "--godot-bin",
-            help="Double-precision Godot executable matching --godot-version exactly.",
+            help="Godot executable for api-custom matching --godot-version exactly.",
         ),
     ] = None,
     renderer: Annotated[
         Renderer,
         typer.Option("--renderer", help="Godot rendering backend."),
-    ] = Renderer.COMPATIBILITY,
+    ] = Renderer.FORWARD_PLUS,
     yes: Annotated[
         bool,
         typer.Option("--yes", "-y", help="Skip prompts; requires NAME and --parent."),
@@ -386,7 +464,7 @@ def main(
     console.print(
         Panel(
             "Godot + Rust project setup\n"
-            "Sibling godot/ and rust/ directories · Godot 4.2+ · Rust 1.94+\n"
+            "Sibling godot/ and rust/ directories · Godot 4.2–4.8 · Rust 1.94+\n"
             "Git and Cargo must be installed; the first build needs crates.io access.",
             title="godot-rust-scaffold",
             border_style="cyan",
@@ -417,6 +495,9 @@ def main(
         if root.exists() or root.is_symlink():
             raise ValueError(f"Destination already exists; nothing was changed: {root}")
 
+        if yes and double_precision and godot_bin is None:
+            raise ValueError("--double-precision requires --godot-bin PATH.")
+
         features = None
         if not yes:
             console.rule("Choose project settings")
@@ -431,61 +512,175 @@ def main(
                 )
             source = ctx.get_parameter_source("double_precision")
             if source is not None and source.name == "DEFAULT":
-                double_precision = questionary.select(
-                    "Precision (f32 single / f64 double; double needs a custom engine)",
-                    choices=["single", "double"],
-                    default="single",
-                ).unsafe_ask() == "double"
+                double_precision = (
+                    questionary.select(
+                        "Precision (f32 single / f64 double; double needs a custom engine)",
+                        choices=["single", "double"],
+                        default="single",
+                    ).unsafe_ask()
+                    == "double"
+                )
             source = ctx.get_parameter_source("godot_version")
             if source is not None and source.name == "DEFAULT":
                 features = _crate_features(godot_crate_version)
-                versions = sorted(
+                prebuilt_versions = sorted(
                     (
                         feature.removeprefix("api-").replace("-", ".")
                         for feature in features
                         if re.fullmatch(r"api-4-\d+(?:-\d+)?", feature)
                         and int(feature.split("-")[2]) >= 2
-                        and (
-                            not double_precision
-                            or "-".join(feature.split("-")[:3]) in features
-                        )
                     ),
                     key=lambda version: tuple(map(int, version.split("."))),
                 )
-                if not versions:
+                has_custom = "api-custom" in features
+                choices = [
+                    questionary.Choice(title=version, value=version)
+                    for version in prebuilt_versions
+                ]
+                if (
+                    DEFAULT_INTERACTIVE_GODOT_VERSION not in prebuilt_versions
+                    and has_custom
+                ):
+                    choices.append(
+                        questionary.Choice(
+                            title=(
+                                f"{DEFAULT_INTERACTIVE_GODOT_VERSION} "
+                                "(api-custom · local Godot binary)"
+                            ),
+                            value=DEFAULT_INTERACTIVE_GODOT_VERSION,
+                        )
+                    )
+                if has_custom:
+                    choices.append(
+                        questionary.Choice(
+                            title="custom (other local Godot binary)",
+                            value=_CUSTOM_API_CHOICE,
+                        )
+                    )
+                if not choices:
                     raise ValueError(
                         f"godot crate {godot_crate_version} has no supported Godot APIs."
                     )
+                if (
+                    DEFAULT_INTERACTIVE_GODOT_VERSION in prebuilt_versions
+                    or has_custom
+                ):
+                    default_choice = DEFAULT_INTERACTIVE_GODOT_VERSION
+                elif DEFAULT_GODOT_VERSION in prebuilt_versions:
+                    default_choice = DEFAULT_GODOT_VERSION
+                else:
+                    default_choice = prebuilt_versions[-1]
                 godot_version = questionary.select(
                     "Godot API version",
-                    choices=versions,
-                    default=godot_version if godot_version in versions else versions[0],
+                    choices=choices,
+                    default=default_choice,
                 ).unsafe_ask()
-            if double_precision and godot_bin is None:
-                console.print(
-                    "Double precision requires Godot built with precision=double "
-                    "and LLVM/libclang. The engine must match the API version exactly."
-                )
-                godot_bin = Path(
-                    Prompt.ask("Custom Godot executable", console=console)
-                )
 
-        if double_precision and godot_bin is None:
-            raise ValueError("--double-precision requires --godot-bin PATH.")
-        if godot_bin is not None and not double_precision:
-            raise ValueError("--godot-bin is only used with --double-precision.")
-        godot_version = validate_versions(
-            godot_crate_version, godot_version, double_precision, features=features
+        requested_version: str | None = (
+            None
+            if godot_version == _CUSTOM_API_CHOICE
+            else normalize_godot_version(godot_version)
         )
-        if godot_bin is not None:
-            godot_bin = validate_double_engine(godot_bin, godot_version)
+        if features is None:
+            features = _crate_features(godot_crate_version)
+        prebuilt_feature = (
+            None
+            if requested_version is None
+            else "api-" + requested_version.replace(".", "-")
+        )
+        has_prebuilt = prebuilt_feature is not None and prebuilt_feature in features
+        use_custom_api = double_precision or godot_bin is not None or not has_prebuilt
+
+        if use_custom_api:
+            if (
+                not double_precision
+                and godot_bin is None
+                and not has_prebuilt
+                and requested_version is not None
+                and "api-custom" not in features
+            ):
+                validate_versions(
+                    godot_crate_version,
+                    requested_version,
+                    False,
+                    features=features,
+                    use_custom_api=False,
+                )
+            validate_versions(
+                godot_crate_version,
+                requested_version or DEFAULT_GODOT_VERSION,
+                double_precision,
+                features=features,
+                use_custom_api=True,
+            )
+
+            if godot_bin is None:
+                if (
+                    not double_precision
+                    and not has_prebuilt
+                    and requested_version is not None
+                ):
+                    console.print(
+                        f"Note: godot {godot_crate_version} does not publish "
+                        f"{prebuilt_feature} yet; enabling api-custom with your local "
+                        f"Godot {requested_version} executable until official "
+                        f"{requested_version} support is released.",
+                        style="yellow",
+                    )
+                if double_precision:
+                    llvm_note = (
+                        " and LLVM/libclang"
+                        if _needs_llvm_for_custom_api(godot_crate_version)
+                        else ""
+                    )
+                    console.print(
+                        "Double precision requires Godot built with precision=double"
+                        f"{llvm_note}. The engine must match the API version exactly."
+                    )
+                    godot_bin = _prompt_godot_binary(
+                        double_precision=True, detected=None
+                    )
+                else:
+                    detected = find_godot_binary()
+                    if not yes:
+                        godot_bin = _prompt_godot_binary(
+                            double_precision=False, detected=detected
+                        )
+                    elif detected is not None:
+                        godot_bin = detected
+                    else:
+                        supported = _supported_api_list(features)
+                        raise ValueError(
+                            f"godot crate {godot_crate_version} does not publish "
+                            f"{prebuilt_feature}. Pass --godot-bin PATH (or install "
+                            f"Godot {requested_version} on PATH) to build with "
+                            f"api-custom, or choose a prebuilt API: "
+                            f"{supported or 'none'}."
+                        )
+
+            godot_bin, godot_version = validate_engine(
+                godot_bin, requested_version, double_precision=double_precision
+            )
+        else:
+            assert requested_version is not None
+            godot_version = validate_versions(
+                godot_crate_version,
+                requested_version,
+                False,
+                features=features,
+                use_custom_api=False,
+            )
+
         console.rule("Step 3 · Review")
+        bindings_summary = f"godot {godot_crate_version} · API {godot_version}"
+        if use_custom_api:
+            bindings_summary += " (api-custom)"
         summary = Table(show_header=False, box=None)
         for label, value in (
             ("Project", name),
             ("Directory", str(root)),
             ("Rust crate", crate),
-            ("Bindings", f"godot {godot_crate_version} · API {godot_version}"),
+            ("Bindings", bindings_summary),
             ("Precision", "double (f64)" if double_precision else "single (f32)"),
             ("Renderer", renderer.value),
             (
@@ -495,13 +690,27 @@ def main(
         ):
             summary.add_row(label, value)
         console.print(summary)
-        if double_precision:
-            console.print(
-                f"Custom double-precision engine: {godot_bin}\n"
-                "Building api-custom requires LLVM/libclang. Rebuilds use this engine; "
-                "standard Godot downloads are incompatible.",
-                style="yellow",
-            )
+        if use_custom_api:
+            notes: list[str] = []
+            if double_precision:
+                notes.append(f"Custom double-precision engine: {godot_bin}")
+                notes.append(
+                    "Rebuilds use this engine; standard Godot downloads are incompatible."
+                )
+            else:
+                notes.append(f"Using api-custom with Godot executable: {godot_bin}")
+                if not has_prebuilt:
+                    notes.append(
+                        f"godot {godot_crate_version} does not publish prebuilt "
+                        f"api-{godot_version.replace('.', '-')} yet; api-custom is "
+                        f"enabled until official {godot_version} support is released."
+                    )
+                notes.append("Rebuilds use this engine.")
+            if _needs_llvm_for_custom_api(godot_crate_version):
+                notes.append(
+                    "Building api-custom with godot < 0.5.3 requires LLVM/libclang."
+                )
+            console.print("\n".join(notes), style="yellow")
         if not yes and not Confirm.ask(
             "Create this project?", default=True, console=console
         ):

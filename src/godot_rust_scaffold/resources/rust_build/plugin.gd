@@ -2,6 +2,7 @@
 extends EditorPlugin
 
 var _button: Button
+var _dock: Control
 var _panel: VBoxContainer
 var _cargo: LineEdit
 var _status: Label
@@ -12,7 +13,7 @@ var _thread: Thread
 
 func _enter_tree() -> void:
 	_panel = VBoxContainer.new()
-	_panel.custom_minimum_size.y = 220 * get_editor_interface().get_editor_scale()
+	_panel.custom_minimum_size.y = 220 * EditorInterface.get_editor_scale()
 	var settings_row := HBoxContainer.new()
 	_panel.add_child(settings_row)
 	var label := Label.new()
@@ -21,7 +22,7 @@ func _enter_tree() -> void:
 	_cargo = LineEdit.new()
 	_cargo.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_cargo.placeholder_text = "cargo (PATH), or an absolute executable path"
-	_cargo.text = get_editor_interface().get_editor_settings().get_project_metadata(
+	_cargo.text = EditorInterface.get_editor_settings().get_project_metadata(
 		"rust_build", "cargo_path", _default_cargo()
 	)
 	settings_row.add_child(_cargo)
@@ -38,7 +39,16 @@ func _enter_tree() -> void:
 	_output.selection_enabled = true
 	_output.scroll_following = true
 	_panel.add_child(_output)
-	add_control_to_bottom_panel(_panel, "Rust Build")
+	if ClassDB.class_exists(&"EditorDock"):
+		_dock = ClassDB.instantiate(&"EditorDock")
+		_dock.set("title", "Rust Build")
+		_dock.set("layout_key", "rust_build")
+		# EditorDock.DOCK_SLOT_BOTTOM = 8.
+		_dock.set("default_slot", 8)
+		_dock.add_child(_panel)
+		call("add_dock", _dock)
+	else:
+		add_control_to_bottom_panel(_panel, "Rust Build")
 	_button = Button.new()
 	_button.text = "Build Rust"
 	_button.tooltip_text = "Build the Rust extension (debug). Output appears when Cargo finishes."
@@ -55,8 +65,21 @@ func _exit_tree() -> void:
 		_thread = null
 	remove_control_from_container(CONTAINER_TOOLBAR, _button)
 	_button.queue_free()
-	remove_control_from_bottom_panel(_panel)
-	_panel.queue_free()
+	if _dock != null:
+		call("remove_dock", _dock)
+		_dock.queue_free()
+		_dock = null
+	else:
+		remove_control_from_bottom_panel(_panel)
+		_panel.queue_free()
+
+
+func _show_panel() -> void:
+	if _dock != null:
+		_dock.call("open")
+		_dock.call("make_visible")
+	else:
+		make_bottom_panel_item_visible(_panel)
 
 
 func _default_cargo() -> String:
@@ -76,15 +99,15 @@ func _default_cargo() -> String:
 func _start_build() -> void:
 	if _thread != null:
 		return
-	make_bottom_panel_item_visible(_panel)
-	if get_editor_interface().is_playing_scene():
+	_show_panel()
+	if EditorInterface.is_playing_scene():
 		_status.text = "Stop the running game before rebuilding its native library."
 		return
 	var cargo := _cargo.text.strip_edges()
 	if cargo.is_empty():
 		_status.text = "Enter Cargo's executable name or absolute path (without quotes or arguments)."
 		return
-	get_editor_interface().get_editor_settings().set_project_metadata("rust_build", "cargo_path", cargo)
+	EditorInterface.get_editor_settings().set_project_metadata("rust_build", "cargo_path", cargo)
 	var rust := ProjectSettings.globalize_path("res://").path_join("../rust").simplify_path()
 	if not FileAccess.file_exists(rust.path_join("Cargo.toml")):
 		_status.text = "Cannot build: sibling rust/Cargo.toml is missing."
@@ -143,7 +166,7 @@ func _set_building(building: bool) -> void:
 func _build() -> bool:
 	# Do not launch a game against a library that Cargo is still replacing.
 	if _thread != null:
-		make_bottom_panel_item_visible(_panel)
+		_show_panel()
 		_status.text = "Wait for the Rust build to finish before running the game."
 		return false
 	return true
@@ -152,7 +175,7 @@ func _build() -> bool:
 func _restart_editor() -> void:
 	if _thread != null:
 		return
-	if get_editor_interface().is_playing_scene():
+	if EditorInterface.is_playing_scene():
 		_status.text = "Stop the running game before restarting the editor."
 		return
-	get_editor_interface().restart_editor(true)
+	EditorInterface.restart_editor(true)

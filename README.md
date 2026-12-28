@@ -7,7 +7,7 @@ CLI for creating a Rust + Godot project using the [godot-rust book’s recommend
 - [uv](https://docs.astral.sh/uv/) and Python 3.12+
 - Git and Rust 1.94+ (including Cargo)
 - Internet access to the crates.io index for version verification and dependencies
-- Godot at least as new as the selected API version (4.2 by default)
+- Godot at least as new as the selected API version (Godot 4.8 supported; `4.7` prebuilt default in `--yes` mode, `4.8` prompted by default interactively)
 
 ## Install and run
 
@@ -34,33 +34,43 @@ godot-rust-scaffold
 Use the ↑/↓ arrow keys to highlight a choice, then Enter to select it. Each picker
 starts on its default; Ctrl+C cancels setup before any project files are created.
 
-- **Renderer:** `forward+`, `mobile`, or `compatibility` (default).
+- **Renderer:** `forward+` (default), `mobile`, or `compatibility`.
 - **Precision:** `single` (f32, default) or `double` (f64).
-- **Godot API version:** versions supported by the selected `godot` crate, fetched
-  from crates.io. Defaults to `4.2` when supported, otherwise the lowest supported
-  version of at least 4.2.
+- **Godot API version:** published prebuilt API versions supported by the selected
+  `godot` crate (fetched from crates.io), plus `4.8 (api-custom · local Godot binary)`
+  when `api-4-8` is not yet published and `custom (other local Godot binary)`. Defaults
+  to `4.8` when prompted (using `api-custom` until an official `godot` crate release
+  publishes `api-4-8`, then switching to prebuilt `api-4-8` automatically).
 
 Explicit `--renderer`, `--double-precision`, and `--godot-version` options skip
-their respective selection prompts. Double precision also prompts for a custom
-Godot executable unless `--godot-bin` is supplied; the engine is verified before
-creation. Use `--godot-version` to request a custom engine patch version that isn't
-in the prebuilt API list.
+their respective selection prompts. Whenever `api-custom` is used (including Godot 4.8
+before prebuilt `api-4-8` is published, or double precision), the CLI verifies the
+local Godot executable before creating any files. For single precision, it auto-detects
+`godot4` / `godot` on `PATH` (or `/Applications/Godot.app/Contents/MacOS/Godot` on
+macOS) unless `--godot-bin` is supplied.
 
 Noninteractive mode skips all prompts and keeps the defaults for omitted settings
-(parent dir must already exist):
+(`forward+`, `godot 0.5.6`, prebuilt `api-4-7` so no local Godot binary is required;
+parent dir must already exist):
 
 ```sh
 godot-rust-scaffold "My Game" --parent ~/Projects --yes
 ```
 
+To target Godot 4.8 noninteractively:
+
+```sh
+godot-rust-scaffold "My Game" --parent ~/Projects --yes --godot-version 4.8
+```
+
 ## Rendering backend
 
 Use `--renderer` in either interactive or noninteractive mode, or choose from the
-interactive list. Compatibility remains the default; unknown choices are rejected
-before setup starts.
+interactive list. Forward+ is the default; unknown choices are rejected before setup
+starts.
 
 ```sh
-godot-rust-scaffold "My Game" --parent ~/Projects --yes --renderer forward+
+godot-rust-scaffold "My Game" --parent ~/Projects --yes --renderer compatibility
 ```
 
 | Choice          | Desktop renderer                   | Mobile override                    |
@@ -79,15 +89,15 @@ Options work in both interactive and noninteractive mode:
 
 ```sh
 godot-rust-scaffold "My Game" --parent ~/Projects --yes \
-  --godot-crate-version 0.5.5 --godot-version 4.6
+  --godot-crate-version 0.5.6 --godot-version 4.8
 ```
 
-| Option                  | Default | Meaning                                                                                                                                 |
-| ----------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `--godot-crate-version` | `0.5.5` | Exact stable release of the `godot` Rust crate; pinned with `=` in Cargo.toml.                                                          |
-| `--godot-version`       | `4.2`   | Godot API level and minimum runtime version; sets the Cargo `api-*` feature, project version, and `.gdextension` compatibility minimum. |
-| `--double-precision`    | Off     | Enables the crate's `double-precision` feature, making `godot::builtin::real` an `f64` instead of `f32`.                                |
-| `--godot-bin`           | Unset   | Required with double precision: path to a custom Godot editor executable matching the selected version exactly.                         |
+| Option                  | Default    | Meaning                                                                                                                                      |
+| ----------------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--godot-crate-version` | `0.5.6`    | Exact stable release of the `godot` Rust crate; pinned with `=` in Cargo.toml.                                                               |
+| `--godot-version`       | `4.7` (`4.8` prompted) | Godot API level and minimum runtime version; sets the Cargo `api-*` feature, project version, and `.gdextension` compatibility minimum.      |
+| `--double-precision`    | Off        | Enables the crate's `double-precision` feature, making `godot::builtin::real` an `f64` instead of `f32`.                                     |
+| `--godot-bin`           | Auto/Unset | Godot executable for `api-custom` matching the selected version and precision exactly (required with `--double-precision --yes`).            |
 
 Before creating files, the CLI checks the [crates.io index](https://index.crates.io/go/do/godot)
 for a published, non-yanked crate release and the requested features. Invalid or
@@ -95,35 +105,53 @@ unsupported combinations, or a failed registry lookup, stop setup without creati
 the project. Cargo version ranges and prereleases are not accepted.
 
 Godot versions use `4.MINOR` or `4.MINOR.PATCH`, with a minimum of 4.2. Patch zero
-is normalized to the minor API (`4.6.0` becomes `4.6`); other patches require an
-exact feature in the selected crate for standard precision. There is no silent
-fallback to an older API.
-The project's feature tag uses the minor version, while `.gdextension` retains any
-requested nonzero patch minimum. See [godot-rust's API version guidance](https://godot-rust.github.io/book/toolchain/godot-version.html).
+is normalized to the minor API (`4.8.0` becomes `4.8`). The project's feature tag uses
+the minor version, while `.gdextension` retains any requested nonzero patch minimum.
+See [godot-rust's API version guidance](https://godot-rust.github.io/book/toolchain/godot-version.html).
+
+### Godot 4.8 and `api-custom`
+
+**Until a published `godot` crate release includes `api-4-8`, targeting Godot 4.8
+enables `godot`'s `api-custom` feature** using your local Godot 4.8 executable:
+
+- In interactive mode, Godot `4.8` is the default API choice and prompts for your
+  local Godot executable (pre-filled when `godot4`/`godot` is on `PATH` or installed at
+  `/Applications/Godot.app` on macOS).
+- In `--yes` mode, `--godot-version 4.7` (the default) uses prebuilt `api-4-7`—which
+  runs cleanly in Godot 4.8 with hot reload and requires no local Godot binary at
+  scaffold time. Passing `--godot-version 4.8` enables `api-custom` with your local
+  Godot 4.8 executable (auto-detected or via `--godot-bin`).
+- Once a newer `godot` crate release publishes `api-4-8` on crates.io, passing that
+  `--godot-crate-version` automatically uses prebuilt `api-4-8` without `api-custom`.
+
+When `api-custom` is used, the CLI runs a bundled headless script in the engine before
+creating any files to verify its exact stable version (`--godot-version 4.8` expects
+`4.8.0`; use `4.8.1` for a `4.8.1` engine) and precision (`single` vs `double`), then
+saves the absolute engine path in `rust/.cargo/config.toml` (`GDRUST_GODOT_BIN`, or
+`GODOT4_BIN` for crates `< 0.5.0`) so subsequent builds and the in-editor plugin reuse
+it. Update `rust/.cargo/config.toml` when moving the project or sharing it with another
+developer.
+
+Starting with `godot` `0.5.3` (including the default `0.5.6`), `api-custom` uses
+JSON-based code generation and **no longer requires LLVM/libclang**. Older crate
+overrides (`< 0.5.3`) still require [LLVM/libclang for `api-custom`](https://godot-rust.github.io/book/intro/setup.html#llvm).
 
 ### Double precision
 
 **Double precision requires a Godot editor compiled with `precision=double`.**
-Standard Godot downloads are incompatible. The bindings also
-[require a custom API for double precision](https://github.com/godot-rust/gdext/blob/v0.5.5/godot/src/lib.rs),
-so the CLI selects `api-custom` instead of `api-4-*`:
+Standard Godot downloads are incompatible. The bindings
+[require `api-custom` for double precision](https://github.com/godot-rust/gdext/blob/v0.5.6/godot/src/lib.rs),
+so the CLI selects `api-custom` alongside `double-precision`:
 
 ```sh
 godot-rust-scaffold "Large World" --parent ~/Projects --yes \
-  --godot-version 4.6 --double-precision --godot-bin /path/to/godot-double
+  --godot-version 4.8 --double-precision --godot-bin /path/to/godot-double
 ```
 
-Before creating the project, the CLI runs a bundled headless script in the supplied
-engine to verify its stable version and double-precision build. The engine must
-match exactly: `--godot-version 4.6` means 4.6.0; use `4.6.2` for a 4.6.2 engine.
-Custom APIs permit nonzero patches without a prebuilt patch feature, but the crate
-must support the engine's minor version and `api-custom`.
-
-The absolute engine path is saved in `rust/.cargo/config.toml` for subsequent
-builds; update it when moving the project or sharing it with another developer.
-Install [LLVM/libclang as required by api-custom](https://godot-rust.github.io/book/intro/setup.html#llvm).
-The CLI does not install Godot or LLVM. Use the same double-precision engine to run
-the project. See also the [crate's precision documentation](https://docs.rs/godot/0.5.5/godot/#cargo-features).
+The CLI verifies that the supplied engine matches `--godot-version` exactly (stable)
+and was compiled with `precision=double`, and saves its path in
+`rust/.cargo/config.toml`. Use the same double-precision engine to run the project.
+See also the [crate's precision documentation](https://docs.rs/godot/0.5.6/godot/#cargo-features).
 
 Crate overrides may require a newer Rust toolchain or changes to the starter Rust
 code; the final Cargo build checks compilation.
@@ -135,19 +163,21 @@ New projects include an enabled GDScript editor plugin in
 
 1. Save your Rust source files in your code editor and stop any running game.
 2. Click **Build Rust** in Godot's top toolbar.
-3. Open the **Rust Build** bottom panel for the result and compiler output.
+3. Open the **Rust Build** bottom dock/panel for the result and compiler output.
 4. Run the game again to use the rebuilt library.
 
-Cargo runs on a worker thread so the editor stays responsive. Output, including
-compiler errors, appears when the process finishes, not as a live stream.
-Overlapping builds and starting a game during a build are blocked. This is a
-manual debug build; pressing Play does not automatically compile Rust.
+The plugin uses Godot's `EditorDock` API on Godot 4.6–4.8+ and falls back to
+`add_control_to_bottom_panel` on Godot 4.2–4.5. Cargo runs on a worker thread so the
+editor stays responsive. Output, including compiler errors, appears when the process
+finishes, not as a live stream. Overlapping builds and starting a game during a build
+are blocked. This is a manual debug build; pressing Play does not automatically
+compile Rust.
 
 The plugin builds the sibling `rust/Cargo.toml`, explicitly loads
 `rust/.cargo/config.toml` when present, and writes to `rust/target`. This preserves
-the selected API/precision features and the custom Godot executable configured
-for double precision. Custom Cargo targets still need matching `.gdextension`
-paths.
+the selected API/precision features and any Godot executable configured for
+`api-custom` (such as Godot 4.8 or double precision). Custom Cargo targets still need
+matching `.gdextension` paths.
 
 The **Cargo executable** field accepts an executable name or an absolute path,
 without shell quotes or arguments. It defaults to Cargo under `CARGO_HOME` or
@@ -156,11 +186,11 @@ The value is saved when building, in Godot's local project metadata under
 `.godot/`, not in the shared project configuration.
 
 **A successful build does not mean the editor has reloaded the extension.**
-When supported by the engine/bindings combination, Godot's normal hot reload
-runs after switching away from the editor and back. Otherwise use
-**Save & Restart Editor** in the panel to save scenes and refresh editor classes.
-For example, Godot 4.7.2 disabled hot reload for the default API-4.2 extension
-during verification. Restarting the game loads the new library independently.
+When supported by the engine/bindings combination (including `api-4-7` and
+`api-custom` 4.8 in Godot 4.8), Godot's normal hot reload runs after switching away
+from the editor and back. Otherwise use **Save & Restart Editor** in the panel to save
+scenes and refresh editor classes (for example, older `api-4-2` extensions disable
+hot reload in Godot 4.7/4.8). Restarting the game loads the new library independently.
 See [godot-rust's reload guidance](https://godot-rust.github.io/book/intro/hello-world.html#the-gdextension-file).
 
 There is no build cancellation: closing the editor or disabling the plugin
